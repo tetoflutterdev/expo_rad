@@ -10,18 +10,20 @@ import '../widgets/quad_overlay_painter.dart';
 class ScannerPage extends StatefulWidget {
   final List<CameraDescription> cameras;
   final ValueChanged<CapturedXrayBundle> onXrayCaptured;
+  final VoidCallback onNext;
 
   const ScannerPage({
     super.key,
     required this.cameras,
     required this.onXrayCaptured,
+    required this.onNext,
   });
 
   @override
   State<ScannerPage> createState() => _ScannerPageState();
 }
 
-class _ScannerPageState extends State<ScannerPage> {
+class _ScannerPageState extends State<ScannerPage> with WidgetsBindingObserver {
   DateTime _lastProcessed = DateTime.fromMillisecondsSinceEpoch(0);
   final XrayVisionService _visionService = XrayVisionService();
   CameraController? _controller;
@@ -30,45 +32,86 @@ class _ScannerPageState extends State<ScannerPage> {
   bool _isProcessingFrame = false;
   bool _isCapturing = false;
   int _stableFrames = 0;
-  static const int _requiredStableFrames = 10; // ~0.35 ثانية من الثبات الأخضر
+  static const int _requiredStableFrames = 5; // ~0.6 ثانية من الثبات الأخضر
 
   String? _lastWarpedImagePath;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _initCamera();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused) {
+      _disposeCameraSafely();
+    } else if (state == AppLifecycleState.resumed) {
+      if (_lastWarpedImagePath == null) {
+        _initCamera();
+      }
+    }
+  }
+
+  Future<void> _disposeCameraSafely() async {
+    final oldController = _controller;
+    _controller = null;
+    if (oldController != null) {
+      try {
+        if (oldController.value.isStreamingImages) {
+          await oldController.stopImageStream();
+        }
+        await oldController.dispose();
+      } catch (_) {}
+    }
   }
 
   Future<void> _initCamera() async {
     if (widget.cameras.isEmpty) return;
+
+    await _disposeCameraSafely();
 
     final backCamera = widget.cameras.firstWhere(
       (c) => c.lensDirection == CameraLensDirection.back,
       orElse: () => widget.cameras.first,
     );
 
-    _controller = CameraController(
+    final controller = CameraController(
       backCamera,
       ResolutionPreset.high,
       enableAudio: false,
       imageFormatGroup: ImageFormatGroup.yuv420,
     );
 
-    await _controller!.initialize();
-    await _controller!.setFlashMode(
-      FlashMode.off,
-    ); // منع انعكاس الفلاش على فيلم الأشعة
-    if (!mounted) return;
+    _controller = controller;
 
-    setState(() {});
-    _startLiveAnalysis();
+    try {
+      await controller.initialize();
+      await controller.setFlashMode(FlashMode.off);
+      if (!mounted) return;
+      setState(() {});
+      _startLiveAnalysis();
+    } catch (e) {
+      print('CAMERA_INIT_ERROR: $e');
+    }
   }
 
   void _startLiveAnalysis() {
-    if (_controller == null || !_controller!.value.isInitialized) return;
+    final controller = _controller;
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        controller.value.isStreamingImages) {
+      return;
+    }
 
-    _controller!.startImageStream((CameraImage image) {
+    controller.startImageStream((CameraImage image) {
+      if (!mounted || _controller == null) return;
+
       final now = DateTime.now();
       if (_isProcessingFrame ||
           _isCapturing ||
@@ -76,10 +119,9 @@ class _ScannerPageState extends State<ScannerPage> {
         return;
       }
       _lastProcessed = now;
-      if (_isProcessingFrame || _isCapturing) return;
       _isProcessingFrame = true;
 
-      final sensorOrientation = _controller!.description.sensorOrientation;
+      final sensorOrientation = controller.description.sensorOrientation;
       final res = _visionService.analyzeLiveFrame(image, sensorOrientation);
 
       if (res.isIdealCondition) {
@@ -89,46 +131,53 @@ class _ScannerPageState extends State<ScannerPage> {
       }
 
       if (mounted) {
-        if (mounted &&
-            (res.isIdealCondition != _analysisResult.isIdealCondition ||
-                res.guidanceHint != _analysisResult.guidanceHint ||
-                res.isQuadDetected != _analysisResult.isQuadDetected)) {
-          setState(() => _analysisResult = res);
-        }
         setState(() => _analysisResult = res);
       }
 
       _isProcessingFrame = false;
 
       if (_stableFrames >= _requiredStableFrames && !_isCapturing) {
-        _triggerAutoCapture(res.normalizedCorners);
+        _triggerCapture(res.normalizedCorners);
       }
     });
   }
 
-  Future<void> _triggerAutoCapture(List<Offset> corners) async {
-    if (_controller == null || _isCapturing) return;
+  Future<void> _triggerCapture(List<Offset> corners) async {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized || _isCapturing) {
+      return;
+    }
     setState(() => _isCapturing = true);
 
     try {
-      await _controller!.stopImageStream();
-      final XFile rawFile = await _controller!.takePicture();
+      if (controller.value.isStreamingImages) {
+        await controller.stopImageStream();
+      }
+      final XFile rawFile = await controller.takePicture();
 
-      final warpedPath = await _visionService.warpAndSaveHighRes(
-        rawImagePath: rawFile.path,
-        normalizedCorners: corners,
-      );
+      final String finalImagePath;
+      if (corners.length == 4) {
+        finalImagePath = await _visionService.warpAndSaveHighRes(
+          rawImagePath: rawFile.path,
+          normalizedCorners: corners,
+        );
+      } else {
+        finalImagePath = rawFile.path;
+      }
+
+      final bundle = await XrayOcrService.extractFromImage(finalImagePath);
+      print('OCR_RAW_OUTPUT:\n${bundle.rawOcrText}');
 
       if (!mounted) return;
       setState(() {
-        _lastWarpedImagePath = warpedPath;
+        _lastWarpedImagePath = finalImagePath;
         _stableFrames = 0;
         _isCapturing = false;
       });
 
-      final bundle = await XrayOcrService.extractFromImage(warpedPath);
       widget.onXrayCaptured(bundle);
     } catch (e) {
+      print('CAPTURE_OR_OCR_ERROR: $e');
       if (mounted) {
         setState(() {
           _isCapturing = false;
@@ -145,39 +194,106 @@ class _ScannerPageState extends State<ScannerPage> {
       _analysisResult = FrameAnalysisResult.searching();
       _stableFrames = 0;
     });
-    _startLiveAnalysis();
+    if (_controller == null || !_controller!.value.isInitialized) {
+      _initCamera();
+    } else {
+      _startLiveAnalysis();
+    }
   }
 
   @override
   void dispose() {
-    _controller?.dispose();
+    WidgetsBinding.instance.removeObserver(this);
+    _disposeCameraSafely();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    // عرض نتيجة الفرد فور الالتقاط مع زر إعادة التصوير
     if (_lastWarpedImagePath != null) {
       return Column(
         children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                color: const Color(0xFF26E6D9).withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: const Color(0xFF26E6D9).withValues(alpha: 0.35),
+                ),
+              ),
+              child: const Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(
+                    Icons.verified_outlined,
+                    color: Color(0xFF26E6D9),
+                    size: 18,
+                  ),
+                  SizedBox(width: 8),
+                  Text(
+                    'تم ضبط أبعاد الأشعة واستخراج البيانات بنجاح',
+                    style: TextStyle(
+                      color: Color(0xFF26E6D9),
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
           Expanded(
             child: Padding(
               padding: const EdgeInsets.all(16),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: Image.file(
-                  File(_lastWarpedImagePath!),
-                  fit: BoxFit.contain,
+              child: Container(
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  color: Colors.black,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: Colors.white.withValues(alpha: 0.12),
+                  ),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(15),
+                  child: Image.file(
+                    File(_lastWarpedImagePath!),
+                    fit: BoxFit.contain,
+                  ),
                 ),
               ),
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.only(bottom: 20),
-            child: FilledButton.icon(
-              onPressed: _retake,
-              icon: const Icon(Icons.refresh),
-              label: const Text('إعادة تصوير الأشعة'),
+          Container(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+            decoration: BoxDecoration(
+              color: const Color(0xFF121D22),
+              border: Border(
+                top: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
+              ),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _retake,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('إعادة التصوير'),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  flex: 2,
+                  child: FilledButton.icon(
+                    onPressed: widget.onNext,
+                    icon: const Icon(Icons.arrow_forward_rounded),
+                    label: const Text('التالي: بيانات الحالة'),
+                  ),
+                ),
+              ],
             ),
           ),
         ],
@@ -204,40 +320,69 @@ class _ScannerPageState extends State<ScannerPage> {
           ),
         ),
         Positioned(
-          bottom: 28,
+          bottom: 24,
           left: 20,
           right: 20,
-          child: Container(
-            padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 16),
-            decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.75),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: isGreen ? Colors.greenAccent : Colors.amberAccent,
-                width: 1.5,
-              ),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  isGreen ? Icons.check_circle : Icons.crop_free,
-                  color: isGreen ? Colors.greenAccent : Colors.amberAccent,
-                ),
-                const SizedBox(width: 10),
-                Flexible(
-                  child: Text(
-                    _isCapturing
-                        ? 'جاري فرد وضبط أبعاد الأشعة...'
-                        : _analysisResult.guidanceHint,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w600,
+          child: Row(
+            children: [
+              Expanded(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    vertical: 13,
+                    horizontal: 14,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0B1215).withValues(alpha: 0.85),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: isGreen
+                          ? const Color(0xFF26E6D9)
+                          : Colors.amberAccent,
+                      width: 1.5,
                     ),
                   ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        isGreen ? Icons.check_circle : Icons.crop_free,
+                        color: isGreen
+                            ? const Color(0xFF26E6D9)
+                            : Colors.amberAccent,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _isCapturing
+                              ? 'جاري المعالجة...'
+                              : _analysisResult.guidanceHint,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ],
-            ),
+              ),
+              const SizedBox(width: 10),
+              // زر التقاط يدوي فوري عند تحديد الحواف أو في أي وقت
+              FloatingActionButton(
+                heroTag: 'manual_capture_btn',
+                backgroundColor: isGreen
+                    ? const Color(0xFF26E6D9)
+                    : const Color(0xFF18262C),
+                foregroundColor: isGreen
+                    ? const Color(0xFF003734)
+                    : Colors.white,
+                onPressed: _isCapturing
+                    ? null
+                    : () => _triggerCapture(_analysisResult.normalizedCorners),
+                child: const Icon(Icons.camera_alt_rounded),
+              ),
+            ],
           ),
         ),
       ],

@@ -10,7 +10,10 @@ import '../domain/frame_analysis_result.dart';
 
 class XrayVisionService {
   // تحليل إطار البث المباشر (أصفر أم أخضر)
-  FrameAnalysisResult analyzeLiveFrame(CameraImage cameraImage, int sensorOrientation) {
+  FrameAnalysisResult analyzeLiveFrame(
+    CameraImage cameraImage,
+    int sensorOrientation,
+  ) {
     cv.Mat? grayMat;
     cv.Mat? rotatedMat;
     cv.Mat? resizedMat;
@@ -48,7 +51,9 @@ class XrayVisionService {
         final double peri = cv.arcLength(contour, true);
         final approx = cv.approxPolyDP(contour, 0.02 * peri, true);
 
-        if (approx.length == 4 && cv.isContourConvex(approx) && area > maxArea) {
+        if (approx.length == 4 &&
+            cv.isContourConvex(approx) &&
+            area > maxArea) {
           maxArea = area;
           bestQuad = approx.toList();
         }
@@ -70,8 +75,8 @@ class XrayVisionService {
       final ordered = _orderCorners(rawOffsets);
 
       final bool isAreaGood =
-          maxArea >= (totalArea * 0.32) && maxArea <= (totalArea * 0.92);
-      final bool isSharp = sharpness > 85.0;
+          maxArea >= (totalArea * 0.28) && maxArea <= (totalArea * 0.94);
+      final bool isSharp = sharpness > 40.0;
 
       String hint = 'مثالي.. اثبت لالتقاط الأشعة تلقائياً';
       if (!isAreaGood) {
@@ -199,8 +204,9 @@ class XrayVisionService {
     final topLeft = sortedBySum.first;
     final bottomRight = sortedBySum.last;
 
-    final remaining = pts.where((p) => p != topLeft && p != bottomRight).toList()
-      ..sort((a, b) => (a.dy - a.dx).compareTo(b.dy - b.dx));
+    final remaining =
+        pts.where((p) => p != topLeft && p != bottomRight).toList()
+          ..sort((a, b) => (a.dy - a.dx).compareTo(b.dy - b.dx));
     final topRight = remaining.first;
     final bottomLeft = remaining.last;
 
